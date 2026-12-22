@@ -122,6 +122,24 @@ static EFI_STATUS pil_finish(struct pil *pil)
 		}
 	}
 
+	/*
+	 * Stop the lite firmware before initializing the replacement images,
+	 * as the Linux PAS driver does. All images have been checked and
+	 * their metadata prepared, so only now disturb the running DSP.
+	 * Stop the main component first, then the DTB.
+	 */
+	for (enum pil_component b = PIL_COMPONENTS; b > 0; b--) {
+		UINT8 id = pil->type->id[b - 1].lite;
+
+		if (!pil_has_component(pil, b - 1) || !id)
+			continue;
+
+		status = scm_pil_stop(id);
+		/* The lite firmware might not have been running. */
+		Print(u"qebspil: Lite shutdown for %a%a (PAS %d): %r\n",
+		      pil->type->compatible, pil_component_names[b - 1], id, status);
+	}
+
 	for (enum pil_component c = 0; c < PIL_COMPONENTS; c++) {
 		const struct pil_fw *fw = &pil->fw[c];
 
@@ -153,15 +171,6 @@ static EFI_STATUS pil_finish(struct pil *pil)
 			      pil->type->compatible, pil_component_names[c], status);
 			return status;
 		}
-	}
-
-	/* Stop lite firmware in reverse order (full first, then DTB) */
-	for (enum pil_component b = PIL_COMPONENTS; b > 0; b--) {
-		if (!pil_has_component(pil, b - 1) || !pil->type->id[b - 1].lite)
-			continue;
-
-		/* Ignore return status since we don't know if lite was running */
-		scm_pil_stop(pil->type->id[b - 1].lite);
 	}
 
 	for (enum pil_component c = 0; c < PIL_COMPONENTS; c++) {
