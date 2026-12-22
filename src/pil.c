@@ -82,6 +82,20 @@ EFI_STATUS pil_prepare(struct pil *pil)
 			      pil->type->compatible, status);
 			return status;
 		}
+		if (!IsZeroGuid(&pil->type->main_proxy_guid))
+			Print(u"qebspil: Primary proxy vote for %a: %r\n",
+			      pil->type->compatible, status);
+	}
+
+	/*
+	 * X1 ADSP has a separate main-image proxy protocol. Request it
+	 * alongside the existing DTB vote. Some firmware may not expose
+	 * it, so report failures without making this extra vote mandatory.
+	 */
+	if (!IsZeroGuid(&pil->type->main_proxy_guid)) {
+		status = pil_proxy_vote(&pil->type->main_proxy_guid);
+		Print(u"qebspil: Main-image proxy vote for %a: %r\n",
+		      pil->type->compatible, status);
 	}
 
 	/*
