@@ -7,4 +7,6 @@ extern EFI_GUID EfiDtbTableGuid, LoadedImageProtocol;
 void Print(const char16_t *fmt, ...);
 void InitializeLib(EFI_HANDLE image, EFI_SYSTEM_TABLE *table);
 EFI_STATUS LibGetSystemConfigurationTable(EFI_GUID *guid, VOID **data);
+EFI_MEMORY_DESCRIPTOR *LibMemoryMap(UINTN *, UINTN *, UINTN *, UINT32 *);
+void FreePool(void *);
 #endif

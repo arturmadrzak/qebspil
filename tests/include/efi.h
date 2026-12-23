@@ -31,6 +31,16 @@ typedef void *EFI_EVENT;
 #define EFI_DEVICE_ERROR EFIERR(7)
 #define EFI_ERROR(s) ((int64_t)(s) < 0)
 
+#define EFI_PAGE_SIZE 4096
+#define EFI_MEMORY_WP UINT64_C(0x1000)
+#define EFI_MEMORY_RP UINT64_C(0x2000)
+#define EFI_MEMORY_RO UINT64_C(0x20000)
+#define EfiMemoryMappedIO 11
+typedef struct {
+	UINT32 Type;
+	EFI_PHYSICAL_ADDRESS PhysicalStart, VirtualStart;
+	UINT64 NumberOfPages, Attribute;
+} EFI_MEMORY_DESCRIPTOR;
 typedef void *EFI_HANDLE;
 typedef void EFI_SYSTEM_TABLE;
 typedef struct {

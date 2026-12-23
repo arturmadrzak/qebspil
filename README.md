@@ -90,6 +90,34 @@ For a native ARM64 debug build:
 Set `QEBSPIL_WAIT_SMP2P=0` to restore the previous fixed-delay
 behavior. Non-X1E remoteprocs retain that behavior automatically.
 
+### Latitude 7455 ADSP restart acknowledgment experiment
+
+A diagnostic capture on the Latitude 7455 showed ADSP's inbound
+`RESTART_DONE` flag set while the outbound `RESTART_ACK` flag was clear,
+with READY low. Linux negotiated SSR_ACK but did not observe a subsequent
+ADSP interrupt. To test whether the incomplete handshake prevents the full
+ADSP from becoming ready, an **opt-in** firmware experiment is available:
+
+    make clean
+    make QEBSPIL_ADSP_SSR_ACK=1 QEBSPIL_WAIT_SMP2P=1 QEBSPIL_WAIT_MS=10000 QEBSPIL_CAPTURE_MS=10000
+
+It uses the existing SMP2P version-1 items 443/429 only. It requires a
+matching Latitude 7455 DTB, the expected LPASS IPCC SMP2P channel, an EFI
+MMIO descriptor covering the IPCC registers, a successful PAS start,
+mutual SSR_ACK feature support and a pending restart acknowledgment while
+READY/FATAL/STOP remain clear. The AP-owned mailbox must be empty or
+contain only an idle `master-kernel` entry. If necessary, publish that
+entry, mirror RESTART_DONE into RESTART_ACK, and notify ADSP once through
+IPCC. No shared-memory allocation, DSP-owned writes or CDSP changes are
+performed. The existing Linux mailbox-reuse support is required.
+
+The default (`QEBSPIL_ADSP_SSR_ACK=0`) remains read-only. This is a
+hardware experiment, not a confirmed fix. Use a separate EFI binary and
+a known-good boot entry. The EFI map check cannot guarantee actual MMIO
+accessibility, identity mapping or SMEM coherency at ExitBootServices;
+a hang may require a power cycle. A skipped experiment or an ACK sent
+without fresh READY + HANDOVER is inconclusive about the root cause.
+
 Run the host-side SMP2P regression tests with a C compiler (no EFI
 submodules or target hardware needed):
 
@@ -98,8 +126,11 @@ submodules or target hardware needed):
         -DQEBSPIL_CAPTURE_MS=10000 tests/smp2p_test.c -o /tmp/qebspil-smp2p-test
     /tmp/qebspil-smp2p-test
 
-These tests use synthetic SMEM and a mocked X1E device tree. They do
-not exercise EFI memory mapping, cache attributes or actual DSP firmware.
+Repeat the build with `-DQEBSPIL_ADSP_SSR_ACK=1` to test the opt-in
+handshake, including rejection of invalid mailboxes and a mocked IPCC
+doorbell. These tests use synthetic SMEM and a mocked X1E device tree;
+they do not exercise actual EFI memory mapping, cache attributes or
+DSP firmware.
 
 ## Installation
 qebspil is an UEFI boot driver, it can be loaded manually from the EFI shell

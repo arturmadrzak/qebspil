@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Read-only X1E SMP2P boot diagnostics, inspired by CerteKim's
+ * X1E SMP2P boot diagnostics (read-only by default), inspired by CerteKim's
  * qebspil-stdpas commit e9c1d42132e5. SMEM layouts and lookup order
  * follow Linux drivers/soc/qcom/{smem,smp2p}.c.
  */
@@ -27,12 +27,23 @@
 #define SMP2P_HEADER		20
 #define SMP2P_ENTRY		20
 #define SMP2P_MAX_ENTRIES	16
+#define SMP2P_FEATURE_SSR_ACK	(1U << 0)
+#define SMP2P_RESTART_DONE	(1U << 0)
+#define SMP2P_RESTART_ACK	(1U << 1)
 #define SMP2P_FATAL		(1U << 0)
 #define SMP2P_READY		(1U << 1)
 #define SMP2P_HANDOVER		(1U << 2)
 #define SMP2P_STOP		(1U << 3)
 #define POLL_MS			50
 #define CRASH_REASON_LEN	96
+
+#ifndef QEBSPIL_ADSP_SSR_ACK
+#define QEBSPIL_ADSP_SSR_ACK	0
+#endif
+
+#if QEBSPIL_ADSP_SSR_ACK && !QEBSPIL_WAIT_SMP2P
+#error "ADSP SSR experiment requires SMP2P polling"
+#endif
 
 #if QEBSPIL_WAIT_MS < 0 || QEBSPIL_WAIT_MS > 60000 || \
     QEBSPIL_CAPTURE_MS < 0 || QEBSPIL_CAPTURE_MS > 60000
@@ -51,6 +62,8 @@ struct smp2p_state {
 	UINT32 sender;
 	UINT32 receiver;
 	UINT32 entries;
+	UINT32 capacity;
+	UINT32 features;
 	UINT32 value;
 	UINT32 flags;
 	UINT8 version;
@@ -77,7 +90,7 @@ static struct dsp_diag dsps[] = {
 	{ .compatible = "qcom,x1e80100-cdsp-pas", .name = "CDSP", .pid = 5, .crash_item = 601 },
 };
 
-/* UEFI must already expose SMEM at its physical address. No cache writes. */
+/* UEFI must already expose SMEM at its physical address. */
 static UINT32 read32(const volatile UINT8 *p)
 {
 	return *(const volatile UINT32 *)p;
@@ -242,24 +255,15 @@ static EFI_STATUS find_item(struct smem_view region, UINT32 pid, UINT32 item,
 	return EFI_SUCCESS;
 }
 
-static EFI_STATUS read_item_state(struct smem_view region, UINT32 pid,
-				  UINT32 item, BOOLEAN outbound,
+static EFI_STATUS read_mailbox_state(struct smem_view mailbox, UINT32 pid,
+				     BOOLEAN outbound,
 				  struct smp2p_state *state)
 {
 	const char *name = outbound ? "master-kernel" : "slave-kernel";
-	struct smem_view mailbox;
-	const volatile UINT8 *p;
-	EFI_STATUS status;
+	const volatile UINT8 *p = mailbox.base;
 	UINT32 total, valid;
 
 	*state = (struct smp2p_state){ 0 };
-	status = find_item(region, pid, item, &mailbox);
-	if (EFI_ERROR(status)) {
-		state->detail = status == EFI_NOT_FOUND ? "item absent" : "SMEM lookup";
-		return status;
-	}
-
-	p = mailbox.base;
 	if (mailbox.size < SMP2P_HEADER) {
 		state->detail = "short header";
 		return EFI_VOLUME_CORRUPTED;
@@ -270,12 +274,14 @@ static EFI_STATUS read_item_state(struct smem_view region, UINT32 pid,
 	read_barrier();
 	state->header_present = TRUE;
 	state->magic = read32(p);
+	state->features = read32(p + 4) >> 8;
 	state->sender = read16(p + 8);
 	state->receiver = read16(p + 10);
 	state->flags = read32(p + 16);
 	total = read16(p + 12);
 	valid = read16(p + 14);
 	state->entries = valid;
+	state->capacity = total;
 	read_barrier();
 
 	if (!state->version) {
@@ -317,11 +323,211 @@ static EFI_STATUS read_item_state(struct smem_view region, UINT32 pid,
 	return EFI_NOT_FOUND;
 }
 
+static EFI_STATUS read_item_state(struct smem_view region, UINT32 pid,
+				  UINT32 item, BOOLEAN outbound,
+				  struct smp2p_state *state)
+{
+	struct smem_view mailbox;
+	EFI_STATUS status = find_item(region, pid, item, &mailbox);
+
+	if (EFI_ERROR(status)) {
+		*state = (struct smp2p_state){ 0 };
+		state->detail = status == EFI_NOT_FOUND ? "item absent" : "SMEM lookup";
+		return status;
+	}
+
+	return read_mailbox_state(mailbox, pid, outbound, state);
+}
+
 static EFI_STATUS read_state(struct smem_view region, UINT32 pid, UINT32 item,
 			    struct smp2p_state *state)
 {
 	return read_item_state(region, pid, item, FALSE, state);
 }
+
+#if QEBSPIL_ADSP_SSR_ACK
+/*
+ * Experimental Dell Latitude 7455 only. Use Linux's IPCC SEND_ID
+ * register and the ADSP SMP2P mailbox channel from hamoa.dtsi.
+ * No receive-status reads (they may clear interrupts), no register
+ * configuration, no SMEM allocation, and no writes to DSP-owned data.
+ */
+#define X1E_IPCC_BASE		0x00408000U
+#define X1E_IPCC_SIZE		0x1000U
+#define IPCC_SEND_ID		0x0cU
+#define IPCC_LPASS		3U
+#define IPCC_SMP2P		2U
+
+static volatile UINT32 *adsp_doorbell;
+static BOOLEAN adsp_ack_sent;
+static const char *adsp_ack_detail;
+
+static void publish_barrier(void)
+{
+#ifdef __aarch64__
+	__asm__ volatile("dsb oshst" ::: "memory");
+#endif
+}
+
+/* The memory map is checked before EBS, never allocate from late EBS. */
+static BOOLEAN ipcc_in_efi_map(UINT32 addr, UINT32 size)
+{
+	EFI_MEMORY_DESCRIPTOR *map;
+	UINTN count, key, stride;
+	UINT32 version;
+	BOOLEAN permitted = FALSE;
+
+	map = LibMemoryMap(&count, &key, &stride, &version);
+	if (!map)
+		return FALSE;
+
+	if (stride >= sizeof(*map)) {
+		for (UINTN i = 0; i < count; i++) {
+			EFI_MEMORY_DESCRIPTOR *d = (void *)((UINT8 *)map + i * stride);
+			UINT64 off;
+
+			if (d->Type != EfiMemoryMappedIO ||
+			    (d->Attribute & (EFI_MEMORY_RP | EFI_MEMORY_WP | EFI_MEMORY_RO)) ||
+			    (d->VirtualStart && d->VirtualStart != d->PhysicalStart) ||
+			    addr < d->PhysicalStart)
+				continue;
+			off = (UINT64)addr - d->PhysicalStart;
+			if ((off + size - 1) / EFI_PAGE_SIZE < d->NumberOfPages) {
+				permitted = TRUE;
+				break;
+			}
+		}
+	}
+	FreePool(map);
+	return permitted;
+}
+
+static void adsp_ack_prepare(const void *dtb, int node,
+			     UINT32 inbound, UINT32 outbound)
+{
+	UINT32 phandle, client, signal, cells, addr, size;
+	int ipcc, parent;
+
+	if (fdt_node_check_compatible(dtb, 0, "dell,latitude-7455") ||
+	    fdt_node_check_compatible(dtb, 0, "qcom,x1e80100") ||
+	    inbound != 443 || outbound != 429 ||
+	    lkfdt_u32list_get(dtb, node, "mboxes", 0, &phandle) ||
+	    lkfdt_u32list_get(dtb, node, "mboxes", 1, &client) ||
+	    lkfdt_u32list_get(dtb, node, "mboxes", 2, &signal) ||
+	    client != IPCC_LPASS || signal != IPCC_SMP2P)
+		return;
+
+	ipcc = fdt_node_offset_by_phandle(dtb, phandle);
+	if (ipcc < 0 || fdt_node_check_compatible(dtb, ipcc, "qcom,x1e80100-ipcc") ||
+	    !lkfdt_node_is_available(dtb, ipcc) ||
+	    lkfdt_getprop_u32(dtb, ipcc, "#mbox-cells", &cells) || cells != 2)
+		return;
+	parent = fdt_parent_offset(dtb, ipcc);
+	if (parent < 0 || lkfdt_get_reg(dtb, parent, ipcc, &addr, &size) ||
+	    addr != X1E_IPCC_BASE || size != X1E_IPCC_SIZE)
+		return;
+
+	if (!ipcc_in_efi_map(addr, size)) {
+		Print(u"qebspil: ADSP SSR experiment skipped: IPCC not in EFI MMIO map\n");
+		return;
+	}
+
+	adsp_doorbell = (volatile UINT32 *)(UINTN)(addr + IPCC_SEND_ID);
+	Print(u"qebspil: ADSP SSR experiment armed (existing mailbox only)\n");
+}
+
+/*
+ * Update only the AP-owned slot after validating both current headers.
+ * Return a reason on every no-write path, NULL after publishing.
+ */
+static const char *adsp_publish_ack(struct smem_view in, struct smem_view out)
+{
+	static const char master[] = "master-kernel";
+	struct smp2p_state ri, ro;
+	EFI_STATUS status;
+	UINT32 flags, features;
+	volatile UINT8 *p;
+
+	/* Keep the AP write completely outside the DSP-owned item. */
+	if (!in.base || !out.base || ((UINTN)in.base & 3) ||
+	    ((UINTN)out.base & 3) ||
+	    ((UINTN)in.base <= (UINTN)out.base ?
+	     (UINTN)out.base - (UINTN)in.base < in.size :
+	     (UINTN)in.base - (UINTN)out.base < out.size))
+		return "invalid or overlapping mailboxes";
+	if (out.size < SMP2P_HEADER + SMP2P_MAX_ENTRIES * SMP2P_ENTRY)
+		return "AP mailbox too small for Linux reuse";
+
+	if (EFI_ERROR(read_mailbox_state(in, 2, FALSE, &ri)))
+		return "invalid or absent ADSP slave-kernel";
+	status = read_mailbox_state(out, 2, TRUE, &ro);
+	if (status != EFI_SUCCESS && status != EFI_NOT_FOUND)
+		return "invalid AP mailbox";
+	if (ri.version != 1 || ro.version != 1)
+		return "not matching SMP2P v1";
+	if (ri.value & (SMP2P_READY | SMP2P_FATAL | SMP2P_STOP))
+		return "ADSP ready/fatal/stop bit set";
+	features = ri.features & ro.features;
+	if (!(features & SMP2P_FEATURE_SSR_ACK))
+		return "SSR_ACK not mutually supported";
+	if (!!(ri.flags & SMP2P_RESTART_DONE) == !!(ro.flags & SMP2P_RESTART_ACK))
+		return "no pending restart acknowledgment";
+	if (!ro.capacity || !contains(out.size, SMP2P_HEADER, ro.capacity * SMP2P_ENTRY))
+		return "AP mailbox capacity invalid";
+	if (status == EFI_NOT_FOUND && ro.entries)
+		return "AP mailbox contains other entries";
+	if (status == EFI_SUCCESS && (ro.entries != 1 || ro.value))
+		return "AP mailbox already has active entries";
+
+	/* Only the observed Dell state (empty or idle master-kernel) is handled. */
+	p = (volatile UINT8 *)out.base;
+	if (status == EFI_NOT_FOUND) {
+		for (UINTN i = 0; i < 16; i++)
+			p[SMP2P_HEADER + i] = i < sizeof(master) ? master[i] : 0;
+		*(volatile UINT32 *)(p + SMP2P_HEADER + 16) = 0;
+		publish_barrier();
+		*(volatile UINT16 *)(p + 14) = 1;
+	}
+
+	/* Match the Linux negotiated intersection, then mirror RESTART_DONE. */
+	*(volatile UINT32 *)(p + 4) = 1U | (features << 8);
+	flags = ro.flags & ~SMP2P_RESTART_ACK;
+	if (ri.flags & SMP2P_RESTART_DONE)
+		flags |= SMP2P_RESTART_ACK;
+	*(volatile UINT32 *)(p + 16) = flags;
+	publish_barrier();
+	return NULL;
+}
+
+static void try_adsp_ack(const struct dsp_diag *dsp)
+{
+	struct smem_view in, out;
+	const char *detail;
+
+	if (dsp->pid != 2 || dsp->item != 443 || dsp->outbound_item != 429 ||
+	    !dsp->started || !dsp->seen_clear ||
+	    !adsp_doorbell || adsp_ack_sent)
+		return;
+	if (EFI_ERROR(find_item(smem, 2, dsp->item, &in)) ||
+	    EFI_ERROR(find_item(smem, 2, dsp->outbound_item, &out)))
+		detail = "missing ADSP mailbox";
+	else
+		detail = adsp_publish_ack(in, out);
+
+	if (detail) {
+		if (detail != adsp_ack_detail)
+			Print(u"qebspil: ADSP SSR experiment waiting: %a\n", detail);
+		adsp_ack_detail = detail;
+		return;
+	}
+
+	/* AP-side SMEM stores must be visible before ringing the DSP. */
+	*adsp_doorbell = (IPCC_LPASS << 16) | IPCC_SMP2P;
+	publish_barrier();
+	adsp_ack_sent = TRUE;
+	Print(u"qebspil: ADSP SSR ACK published; IPCC SMP2P notified\n");
+}
+#endif
 
 static struct dsp_diag *find_dsp(const struct pil *pil)
 {
@@ -337,6 +543,11 @@ void smp2p_prepare(const void *dtb)
 	UINT32 addr, size, local, remote, item, outbound;
 
 	smem = (struct smem_view){ 0 };
+#if QEBSPIL_ADSP_SSR_ACK
+	adsp_doorbell = NULL;
+	adsp_ack_sent = FALSE;
+	adsp_ack_detail = NULL;
+#endif
 	for (UINTN i = 0; i < ARRAY_SIZE(dsps); i++) {
 		dsps[i].item = 0;
 		dsps[i].outbound_item = 0;
@@ -384,6 +595,10 @@ void smp2p_prepare(const void *dtb)
 			dsps[i].item = item;
 			dsps[i].outbound_item = outbound;
 			dsps[i].configured = TRUE;
+#if QEBSPIL_ADSP_SSR_ACK
+			if (remote == 2)
+				adsp_ack_prepare(dtb, node, item, outbound);
+#endif
 		}
 	}
 }
@@ -401,9 +616,9 @@ static void sample(struct dsp_diag *dsp, const char *stage, BOOLEAN always)
 		/* Do not count an old lite READY as proof of full startup. */
 		if (always || dsp->last_status != status ||
 		    dsp->last.value != now.value || dsp->last.flags != now.flags ||
-		    dsp->last.version != now.version)
-			Print(u"qebspil: %a %a v%d 0x%08x flags=0x%x R=%d H=%d F=%d S=%d\n",
-			      dsp->name, stage, now.version, now.value, now.flags,
+		    dsp->last.version != now.version || dsp->last.features != now.features)
+			Print(u"qebspil: %a %a v%d 0x%08x flags=0x%x feat=%x R=%d H=%d F=%d S=%d\n",
+			      dsp->name, stage, now.version, now.value, now.flags, now.features,
 			      !!(now.value & SMP2P_READY), !!(now.value & SMP2P_HANDOVER),
 			      !!(now.value & SMP2P_FATAL), !!(now.value & SMP2P_STOP));
 	} else if (always || dsp->last_status != status ||
@@ -411,21 +626,22 @@ static void sample(struct dsp_diag *dsp, const char *stage, BOOLEAN always)
 		   dsp->last.version != now.version ||
 		   dsp->last.entries != now.entries ||
 		   dsp->last.flags != now.flags ||
+		   dsp->last.features != now.features ||
 		   dsp->last.magic != now.magic ||
 		   dsp->last.sender != now.sender ||
 		   dsp->last.receiver != now.receiver) {
 		Print(u"qebspil: %a %a inbound %d: %r (%a)\n",
 		      dsp->name, stage, dsp->item, status, now.detail);
 		if (now.header_present)
-			Print(u"qebspil:   magic=%08x v%d %d->%d n=%d flags=%x\n",
+			Print(u"qebspil:   magic=%08x v%d %d->%d n=%d flags=%x feat=%x\n",
 			      now.magic, now.version, now.sender, now.receiver,
-			      now.entries, now.flags);
+			      now.entries, now.flags, now.features);
 	}
 	dsp->last_status = status;
 	dsp->last = now;
 }
 
-/* Observe the AP-owned mailbox too; never reset or negotiate it here. */
+/* Observe the AP-owned mailbox without modifying it. */
 static void sample_outbound(const struct dsp_diag *dsp, const char *stage)
 {
 	struct smp2p_state out;
@@ -436,9 +652,9 @@ static void sample_outbound(const struct dsp_diag *dsp, const char *stage)
 
 	status = read_item_state(smem, dsp->pid, dsp->outbound_item, TRUE, &out);
 	if (out.header_present)
-		Print(u"qebspil: %a %a AP->DSP %d v%d %d->%d n=%d flags=%x master=%x (%a)\n",
+		Print(u"qebspil: %a %a AP->DSP %d v%d %d->%d n=%d flags=%x feat=%x master=%x (%a)\n",
 		      dsp->name, stage, dsp->outbound_item, out.version,
-		      out.sender, out.receiver, out.entries, out.flags,
+		      out.sender, out.receiver, out.entries, out.flags, out.features,
 		      out.value, out.detail);
 	else
 		Print(u"qebspil: %a %a AP->DSP %d: %r (%a)\n",
@@ -580,6 +796,9 @@ BOOLEAN smp2p_wait_for_remotes(void)
 			if (!dsp->started || !dsp->configured)
 				continue;
 			sample(dsp, "poll", FALSE);
+#if QEBSPIL_ADSP_SSR_ACK
+			try_adsp_ack(dsp);
+#endif
 			if (!ready(dsp))
 				pending = TRUE;
 		}
@@ -627,6 +846,9 @@ BOOLEAN smp2p_wait_for_remotes(void)
 		      dsps[i].name, attach_state(&dsps[i]),
 		      ready(&dsps[i]) ? "VERIFIED" : "NOT VERIFIED");
 	}
-	Print(u"qebspil: Continuing to OS (diagnostics only)\n");
+#if QEBSPIL_ADSP_SSR_ACK
+	Print(u"qebspil: ADSP SSR experiment: %a\n", adsp_ack_sent ? "ACK sent" : "no write");
+#endif
+	Print(u"qebspil: Continuing to OS\n");
 	return TRUE;
 }
