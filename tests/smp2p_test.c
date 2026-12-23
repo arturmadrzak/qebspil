@@ -181,10 +181,19 @@ static void test_adsp_ack(void) {
 	/* Arm only on a matching, writable MMIO descriptor. */
 	mmio=(EFI_MEMORY_DESCRIPTOR){.Type=EfiMemoryMappedIO,.PhysicalStart=0x408000,.NumberOfPages=1};
 	smp2p_prepare((const void *)1);
-	assert((UINTN)adsp_doorbell==0x40800c); test_count++;
+	assert((UINTN)adsp_doorbell==0x40800c && !adsp_arm_detail); test_count++;
 	mmio.Attribute=EFI_MEMORY_RO;
 	smp2p_prepare((const void *)1);
-	assert(!adsp_doorbell); test_count++;
+	assert(!adsp_doorbell && !strcmp(adsp_ack_result(),"IPCC EFI MMIO is access-protected")); test_count++;
+	mmio.Attribute=0; mmio.Type=0;
+	smp2p_prepare((const void *)1);
+	assert(!adsp_doorbell && !strcmp(adsp_ack_result(),"IPCC range is not EFI MMIO")); test_count++;
+	mmio.Type=EfiMemoryMappedIO; mmio.PhysicalStart=0x40a000;
+	smp2p_prepare((const void *)1);
+	assert(!adsp_doorbell && !strcmp(adsp_ack_result(),"IPCC range absent from EFI memory map")); test_count++;
+	mmio.PhysicalStart=0x408000; mmio.VirtualStart=0x508000;
+	smp2p_prepare((const void *)1);
+	assert(!adsp_doorbell && !strcmp(adsp_ack_result(),"IPCC EFI MMIO is not identity mapped")); test_count++;
 
 	/* Full item lookup and one doorbell only; CDSP/wrong item untouched. */
 	init(12); in=uncached(0,0x10000,0,2,443,2,0);
@@ -197,6 +206,7 @@ static void test_adsp_ack(void) {
 	dsp.pid=2; dsp.item=94; try_adsp_ack(&dsp); assert(!doorbell);
 	dsp.item=443; try_adsp_ack(&dsp);
 	assert(adsp_ack_sent && doorbell==0x30002 && read32(out+16)==2);
+	assert(!strcmp(adsp_ack_result(),"ACK sent"));
 	doorbell=0; try_adsp_ack(&dsp); assert(!doorbell);
 	test_count++;
 	smp2p_prepare(NULL);

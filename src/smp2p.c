@@ -361,6 +361,7 @@ static EFI_STATUS read_state(struct smem_view region, UINT32 pid, UINT32 item,
 static volatile UINT32 *adsp_doorbell;
 static BOOLEAN adsp_ack_sent;
 static const char *adsp_ack_detail;
+static const char *adsp_arm_detail;
 
 static void publish_barrier(void)
 {
@@ -370,36 +371,43 @@ static void publish_barrier(void)
 }
 
 /* The memory map is checked before EBS, never allocate from late EBS. */
-static BOOLEAN ipcc_in_efi_map(UINT32 addr, UINT32 size)
+static const char *ipcc_map_error(UINT32 addr, UINT32 size)
 {
 	EFI_MEMORY_DESCRIPTOR *map;
 	UINTN count, key, stride;
 	UINT32 version;
-	BOOLEAN permitted = FALSE;
+	const char *detail = "IPCC range absent from EFI memory map";
 
 	map = LibMemoryMap(&count, &key, &stride, &version);
 	if (!map)
-		return FALSE;
+		return "EFI memory map unavailable";
 
-	if (stride >= sizeof(*map)) {
+	if (stride < sizeof(*map)) {
+		detail = "invalid EFI memory descriptor size";
+	} else {
 		for (UINTN i = 0; i < count; i++) {
 			EFI_MEMORY_DESCRIPTOR *d = (void *)((UINT8 *)map + i * stride);
 			UINT64 off;
 
-			if (d->Type != EfiMemoryMappedIO ||
-			    (d->Attribute & (EFI_MEMORY_RP | EFI_MEMORY_WP | EFI_MEMORY_RO)) ||
-			    (d->VirtualStart && d->VirtualStart != d->PhysicalStart) ||
-			    addr < d->PhysicalStart)
+			if (addr < d->PhysicalStart)
 				continue;
 			off = (UINT64)addr - d->PhysicalStart;
-			if ((off + size - 1) / EFI_PAGE_SIZE < d->NumberOfPages) {
-				permitted = TRUE;
+			if ((off + size - 1) / EFI_PAGE_SIZE >= d->NumberOfPages)
+				continue;
+			if (d->Type != EfiMemoryMappedIO)
+				detail = "IPCC range is not EFI MMIO";
+			else if (d->Attribute & (EFI_MEMORY_RP | EFI_MEMORY_WP | EFI_MEMORY_RO))
+				detail = "IPCC EFI MMIO is access-protected";
+			else if (d->VirtualStart && d->VirtualStart != d->PhysicalStart)
+				detail = "IPCC EFI MMIO is not identity mapped";
+			else {
+				detail = NULL;
 				break;
 			}
 		}
 	}
 	FreePool(map);
-	return permitted;
+	return detail;
 }
 
 static void adsp_ack_prepare(const void *dtb, int node,
@@ -408,27 +416,37 @@ static void adsp_ack_prepare(const void *dtb, int node,
 	UINT32 phandle, client, signal, cells, addr, size;
 	int ipcc, parent;
 
+	/* Every rejected guard is reported again at the capture pause. */
+	adsp_doorbell = NULL;
+	adsp_arm_detail = "not a Latitude 7455 X1E DTB";
 	if (fdt_node_check_compatible(dtb, 0, "dell,latitude-7455") ||
-	    fdt_node_check_compatible(dtb, 0, "qcom,x1e80100") ||
-	    inbound != 443 || outbound != 429 ||
-	    lkfdt_u32list_get(dtb, node, "mboxes", 0, &phandle) ||
+	    fdt_node_check_compatible(dtb, 0, "qcom,x1e80100"))
+		return;
+	adsp_arm_detail = "unexpected ADSP SMEM IDs";
+	if (inbound != 443 || outbound != 429)
+		return;
+	adsp_arm_detail = "unexpected ADSP mailbox channel";
+	if (lkfdt_u32list_get(dtb, node, "mboxes", 0, &phandle) ||
 	    lkfdt_u32list_get(dtb, node, "mboxes", 1, &client) ||
 	    lkfdt_u32list_get(dtb, node, "mboxes", 2, &signal) ||
 	    client != IPCC_LPASS || signal != IPCC_SMP2P)
 		return;
 
+	adsp_arm_detail = "unexpected IPCC node or binding";
 	ipcc = fdt_node_offset_by_phandle(dtb, phandle);
 	if (ipcc < 0 || fdt_node_check_compatible(dtb, ipcc, "qcom,x1e80100-ipcc") ||
 	    !lkfdt_node_is_available(dtb, ipcc) ||
 	    lkfdt_getprop_u32(dtb, ipcc, "#mbox-cells", &cells) || cells != 2)
 		return;
+	adsp_arm_detail = "unexpected IPCC register range";
 	parent = fdt_parent_offset(dtb, ipcc);
 	if (parent < 0 || lkfdt_get_reg(dtb, parent, ipcc, &addr, &size) ||
 	    addr != X1E_IPCC_BASE || size != X1E_IPCC_SIZE)
 		return;
 
-	if (!ipcc_in_efi_map(addr, size)) {
-		Print(u"qebspil: ADSP SSR experiment skipped: IPCC not in EFI MMIO map\n");
+	adsp_arm_detail = ipcc_map_error(addr, size);
+	if (adsp_arm_detail) {
+		Print(u"qebspil: ADSP SSR experiment skipped: %a\n", adsp_arm_detail);
 		return;
 	}
 
@@ -527,6 +545,20 @@ static void try_adsp_ack(const struct dsp_diag *dsp)
 	adsp_ack_sent = TRUE;
 	Print(u"qebspil: ADSP SSR ACK published; IPCC SMP2P notified\n");
 }
+static const char *adsp_ack_result(void)
+{
+	if (adsp_ack_sent)
+		return "ACK sent";
+	if (!adsp_doorbell)
+		return adsp_arm_detail ? adsp_arm_detail : "not armed";
+	if (!dsps[0].started)
+		return "ADSP PAS start not successful";
+	if (!dsps[0].seen_clear)
+		return "no observed ADSP READY clear";
+	if (adsp_ack_detail)
+		return adsp_ack_detail;
+	return "armed but no eligible ADSP poll";
+}
 #endif
 
 static struct dsp_diag *find_dsp(const struct pil *pil)
@@ -547,6 +579,7 @@ void smp2p_prepare(const void *dtb)
 	adsp_doorbell = NULL;
 	adsp_ack_sent = FALSE;
 	adsp_ack_detail = NULL;
+	adsp_arm_detail = "ADSP SMP2P configuration not found";
 #endif
 	for (UINTN i = 0; i < ARRAY_SIZE(dsps); i++) {
 		dsps[i].item = 0;
@@ -831,6 +864,11 @@ BOOLEAN smp2p_wait_for_remotes(void)
 		      dsps[i].seen_clear);
 	}
 
+#if QEBSPIL_ADSP_SSR_ACK
+	Print(u"qebspil: ADSP SSR enabled: %a\n", adsp_ack_result());
+#else
+	Print(u"qebspil: ADSP SSR disabled at build time\n");
+#endif
 	Print(u"qebspil: Log capture pause: %d ms\n", (UINT32)QEBSPIL_CAPTURE_MS);
 	if (QEBSPIL_CAPTURE_MS && EFI_ERROR(BS->Stall((UINTN)QEBSPIL_CAPTURE_MS * 1000)))
 		Print(u"qebspil: Capture pause failed\n");
@@ -846,9 +884,6 @@ BOOLEAN smp2p_wait_for_remotes(void)
 		      dsps[i].name, attach_state(&dsps[i]),
 		      ready(&dsps[i]) ? "VERIFIED" : "NOT VERIFIED");
 	}
-#if QEBSPIL_ADSP_SSR_ACK
-	Print(u"qebspil: ADSP SSR experiment: %a\n", adsp_ack_sent ? "ACK sent" : "no write");
-#endif
 	Print(u"qebspil: Continuing to OS\n");
 	return TRUE;
 }

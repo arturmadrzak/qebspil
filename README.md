@@ -115,7 +115,10 @@ The default (`QEBSPIL_ADSP_SSR_ACK=0`) remains read-only. This is a
 hardware experiment, not a confirmed fix. Use a separate EFI binary and
 a known-good boot entry. The EFI map check cannot guarantee actual MMIO
 accessibility, identity mapping or SMEM coherency at ExitBootServices;
-a hang may require a power cycle. A skipped experiment or an ACK sent
+a hang may require a power cycle. The final line immediately before
+the log capture pause reports whether the experiment is disabled, an
+ACK was sent, or the exact reason no write occurred. A skipped
+experiment or an ACK sent
 without fresh READY + HANDOVER is inconclusive about the root cause.
 
 Run the host-side SMP2P regression tests with a C compiler (no EFI
