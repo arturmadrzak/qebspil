@@ -22,6 +22,21 @@ static EFI_BOOT_SERVICES bs = {.Stall = stall};
 EFI_BOOT_SERVICES *BS = &bs;
 #if QEBSPIL_ADSP_SSR_ACK
 static EFI_MEMORY_DESCRIPTOR mmio;
+static struct gcd_descriptor gcd;
+static BOOLEAN gcd_available;
+static EFI_STATUS gcd_status;
+static EFI_STATUS get_gcd(EFI_PHYSICAL_ADDRESS addr, struct gcd_descriptor *d) {
+	assert(addr==0x408000); *d=gcd; return gcd_status;
+}
+static struct dxe_services_prefix dxe={
+	.header={.Signature=DXE_SERVICES_SIGNATURE,.HeaderSize=sizeof(struct dxe_services_prefix)},
+	.get_memory_space_descriptor=get_gcd,
+};
+EFI_STATUS LibGetSystemConfigurationTable(EFI_GUID *guid, VOID **data) {
+	assert(!memcmp(guid,&dxe_services_guid,sizeof(*guid)));
+	*data=gcd_available?&dxe:NULL;
+	return gcd_available?EFI_SUCCESS:EFI_NOT_FOUND;
+}
 EFI_MEMORY_DESCRIPTOR *LibMemoryMap(UINTN *count, UINTN *key, UINTN *stride, UINT32 *version) {
 	EFI_MEMORY_DESCRIPTOR *p = malloc(sizeof(*p));
 	assert(p); *p=mmio; *count=1; *key=0; *stride=sizeof(*p); *version=1;
@@ -142,14 +157,17 @@ static void test_adsp_ack(void) {
 	const char *detail;
 
 	init_ack_items(in,out);
-	memcpy(before,a,sizeof(a));
-	assert(!adsp_publish_ack(iv,ov));
+	memcpy(before,a,sizeof(a)); memcpy(snapshot,b,sizeof(b));
+	assert(adsp_publish_ack(iv,ov,TRUE)); /* host cannot validate stage-1 translation */
+	assert(!memcmp(a,before,sizeof(a)) && !memcmp(b,snapshot,sizeof(b)));
+	test_count++;
+	assert(!adsp_publish_ack(iv,ov,FALSE));
 	assert(read_mailbox_state(ov,2,TRUE,&state)==EFI_SUCCESS);
 	assert(state.value==0&&state.entries==1&&state.flags==2&&state.features==1);
 	assert(!memcmp(a,before,sizeof(a)));
 	test_count++;
 	memcpy(snapshot,b,sizeof(b));
-	assert(adsp_publish_ack(iv,ov)); assert(!memcmp(b,snapshot,sizeof(b)));
+	assert(adsp_publish_ack(iv,ov,FALSE)); assert(!memcmp(b,snapshot,sizeof(b)));
 	test_count++;
 	/* Exercise no-write conditions with an otherwise valid pending ACK. */
 	for (unsigned int i=0;i<10;i++) {
@@ -168,14 +186,14 @@ static void test_adsp_ack(void) {
 		case 9: v=iv; break;
 		}
 		memcpy(snapshot,b,sizeof(b)); memcpy(before,a,sizeof(a));
-		detail=adsp_publish_ack(iv,v);
+		detail=adsp_publish_ack(iv,v,FALSE);
 		assert(detail && !memcmp(b,snapshot,sizeof(b)) && !memcmp(a,before,sizeof(a)));
 		test_count++;
 	}
 	init_ack_items(in,out);
 	w16(out+14,1); memcpy(out+20,"master-kernel",14);
 	w32(out+16,0x80);
-	assert(!adsp_publish_ack(iv,ov)); assert(read32(out+16)==0x82);
+	assert(!adsp_publish_ack(iv,ov,FALSE)); assert(read32(out+16)==0x82);
 	test_count++;
 
 	/* Arm only on a matching, writable MMIO descriptor. */
@@ -190,7 +208,38 @@ static void test_adsp_ack(void) {
 	assert(!adsp_doorbell && !strcmp(adsp_ack_result(),"IPCC range is not EFI MMIO")); test_count++;
 	mmio.Type=EfiMemoryMappedIO; mmio.PhysicalStart=0x40a000;
 	smp2p_prepare((const void *)1);
-	assert(!adsp_doorbell && !strcmp(adsp_ack_result(),"IPCC range absent from EFI memory map")); test_count++;
+	assert(!adsp_doorbell && !strcmp(adsp_ack_result(),"DXE GCD service unavailable")); test_count++;
+	gcd_available=TRUE;
+	gcd=(struct gcd_descriptor){.base=0x408000,.length=0x1000,.type=GCD_MEMORY_MAPPED_IO};
+	assert(!ipcc_gcd_error(0x408000,0x1000)); test_count++;
+	smp2p_prepare((const void *)1);
+	assert(!adsp_doorbell && !strcmp(adsp_ack_result(),"ARM64 write-translation probe unavailable")); test_count++;
+	gcd.type=0;
+	smp2p_prepare((const void *)1);
+	assert(!adsp_doorbell && !strcmp(adsp_ack_result(),"IPCC GCD range not MMIO")); test_count++;
+	gcd.type=GCD_MEMORY_MAPPED_IO; gcd.attributes=EFI_MEMORY_RO;
+	smp2p_prepare((const void *)1);
+	assert(!adsp_doorbell && !strcmp(adsp_ack_result(),"IPCC GCD MMIO access-protected")); test_count++;
+	gcd.attributes=0; gcd.length=0x800;
+	assert(!strcmp(ipcc_gcd_error(0x408000,0x1000),"IPCC GCD range incomplete")); test_count++;
+	gcd.length=0x1000; dxe.header.Signature=0;
+	assert(!strcmp(ipcc_gcd_error(0x408000,0x1000),"invalid DXE services table")); test_count++;
+	dxe.header.Signature=DXE_SERVICES_SIGNATURE;
+	gcd_status=EFI_NOT_FOUND;
+	assert(!strcmp(ipcc_gcd_error(0x408000,0x1000),"IPCC missing in DXE GCD map")); test_count++;
+	gcd_status=EFI_SUCCESS;
+	/* PAR decode: reject translation failures, nonidentity and Normal memory. */
+	assert(!ipcc_par_error(0x0400000000408800ULL,0x40800c));
+	assert(ipcc_par_error(1,0x40800c));
+	assert(ipcc_par_error(0x0400000000508800ULL,0x40800c));
+	assert(ipcc_par_error(0x4400000000408800ULL,0x40800c));
+	test_count++;
+	/* Do not use a valid GCD descriptor to override a protected EFI map. */
+	mmio.PhysicalStart=0x408000; mmio.Attribute=EFI_MEMORY_RO;
+	smp2p_prepare((const void *)1);
+	assert(!adsp_doorbell && !strcmp(adsp_ack_result(),"IPCC EFI MMIO is access-protected")); test_count++;
+	mmio.Attribute=0;
+	gcd_available=FALSE;
 	mmio.PhysicalStart=0x408000; mmio.VirtualStart=0x508000;
 	smp2p_prepare((const void *)1);
 	assert(!adsp_doorbell && !strcmp(adsp_ack_result(),"IPCC EFI MMIO is not identity mapped")); test_count++;

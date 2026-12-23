@@ -43,6 +43,11 @@ typedef struct {
 } EFI_MEMORY_DESCRIPTOR;
 typedef void *EFI_HANDLE;
 typedef void EFI_SYSTEM_TABLE;
+#define EFIAPI
+typedef struct {
+	UINT64 Signature;
+	UINT32 Revision, HeaderSize, CRC32, Reserved;
+} EFI_TABLE_HEADER;
 typedef struct {
 	EFI_STATUS (*Stall)(UINTN us);
 	EFI_STATUS (*HandleProtocol)(EFI_HANDLE, EFI_GUID *, VOID **);

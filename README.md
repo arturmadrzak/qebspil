@@ -103,13 +103,24 @@ ADSP from becoming ready, an **opt-in** firmware experiment is available:
 
 It uses the existing SMP2P version-1 items 443/429 only. It requires a
 matching Latitude 7455 DTB, the expected LPASS IPCC SMP2P channel, an EFI
-MMIO descriptor covering the IPCC registers, a successful PAS start,
+MMIO descriptor covering the IPCC registers (or the checked GCD fallback
+below), a successful PAS start,
 mutual SSR_ACK feature support and a pending restart acknowledgment while
 READY/FATAL/STOP remain clear. The AP-owned mailbox must be empty or
 contain only an idle `master-kernel` entry. If necessary, publish that
 entry, mirror RESTART_DONE into RESTART_ACK, and notify ADSP once through
 IPCC. No shared-memory allocation, DSP-owned writes or CDSP changes are
 performed. The existing Linux mailbox-reuse support is required.
+
+Boot-only MMIO can be missing from the UEFI GetMemoryMap() result. If
+that range is absent (not conflicting or access-protected), the driver
+queries the PI DXE GCD resource descriptor instead. Only an existing
+writable MMIO resource is eligible; an ARM64 stage-1 write translation
+must also succeed, return an identity address and have Device-memory
+attributes. This translation is checked again before publishing the ACK
+and issuing the doorbell. No new mapping or memory attribute is installed.
+This cannot verify stage-2 permissions or interconnect access, and the
+translation instruction itself may be trapped by a hypervisor.
 
 The default (`QEBSPIL_ADSP_SSR_ACK=0`) remains read-only. This is a
 hardware experiment, not a confirmed fix. Use a separate EFI binary and
@@ -132,8 +143,8 @@ submodules or target hardware needed):
 Repeat the build with `-DQEBSPIL_ADSP_SSR_ACK=1` to test the opt-in
 handshake, including rejection of invalid mailboxes and a mocked IPCC
 doorbell. These tests use synthetic SMEM and a mocked X1E device tree;
-they do not exercise actual EFI memory mapping, cache attributes or
-DSP firmware.
+they do not exercise actual EFI memory mapping, ARM translation instructions,
+cache attributes or DSP firmware.
 
 ## Installation
 qebspil is an UEFI boot driver, it can be loaded manually from the EFI shell

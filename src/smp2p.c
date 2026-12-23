@@ -362,6 +362,8 @@ static volatile UINT32 *adsp_doorbell;
 static BOOLEAN adsp_ack_sent;
 static const char *adsp_ack_detail;
 static const char *adsp_arm_detail;
+static BOOLEAN adsp_gcd_mapping;
+static const char ipcc_map_absent[] = "IPCC range absent from EFI memory map";
 
 static void publish_barrier(void)
 {
@@ -376,7 +378,7 @@ static const char *ipcc_map_error(UINT32 addr, UINT32 size)
 	EFI_MEMORY_DESCRIPTOR *map;
 	UINTN count, key, stride;
 	UINT32 version;
-	const char *detail = "IPCC range absent from EFI memory map";
+	const char *detail = ipcc_map_absent;
 
 	map = LibMemoryMap(&count, &key, &stride, &version);
 	if (!map)
@@ -410,6 +412,141 @@ static const char *ipcc_map_error(UINT32 addr, UINT32 size)
 	return detail;
 }
 
+/*
+ * PI DXE Services prefix (PI specification, UEFI System Table).
+ * gnu-efi does not provide these PI declarations. Only use the read-only
+ * GetMemorySpaceDescriptor service; never add or change a mapping here.
+ */
+#define DXE_SERVICES_SIGNATURE 0x565245535f455844ULL
+#define GCD_MEMORY_MAPPED_IO 3U
+static EFI_GUID dxe_services_guid =
+	{ 0x05ad34ba, 0x6f02, 0x4214, {0x95,0x2e,0x4d,0xa0,0x39,0x8e,0x2b,0xb9} };
+
+struct gcd_descriptor {
+	EFI_PHYSICAL_ADDRESS base;
+	UINT64 length;
+	UINT64 capabilities;
+	UINT64 attributes;
+	UINT32 type;
+	EFI_HANDLE image;
+	EFI_HANDLE device;
+};
+
+struct dxe_services_prefix {
+	EFI_TABLE_HEADER header;
+	VOID (EFIAPI *unused[4])(VOID);
+	EFI_STATUS (EFIAPI *get_memory_space_descriptor)(EFI_PHYSICAL_ADDRESS,
+							 struct gcd_descriptor *);
+};
+
+static const char *ipcc_gcd_error(UINT32 addr, UINT32 size)
+{
+	struct dxe_services_prefix *dxe = NULL;
+	struct gcd_descriptor d = { 0 };
+	EFI_STATUS status;
+	UINT64 off;
+
+	status = LibGetSystemConfigurationTable(&dxe_services_guid, (VOID **)&dxe);
+	if (EFI_ERROR(status) || !dxe)
+		return "DXE GCD service unavailable";
+	if (dxe->header.Signature != DXE_SERVICES_SIGNATURE ||
+	    dxe->header.HeaderSize < sizeof(*dxe) || !dxe->get_memory_space_descriptor)
+		return "invalid DXE services table";
+
+	status = dxe->get_memory_space_descriptor(addr, &d);
+	if (EFI_ERROR(status))
+		return "IPCC missing in DXE GCD map";
+	Print(u"qebspil: IPCC GCD type=%d attributes=%08x%08x\n",
+	      d.type, (UINT32)(d.attributes >> 32), (UINT32)d.attributes);
+
+	if (addr < d.base)
+		return "invalid IPCC GCD range";
+	off = addr - d.base;
+	if (off > d.length || size > d.length - off)
+		return "IPCC GCD range incomplete";
+	if (d.type != GCD_MEMORY_MAPPED_IO)
+		return "IPCC GCD range not MMIO";
+	if (d.attributes & (EFI_MEMORY_RP | EFI_MEMORY_WP | EFI_MEMORY_RO))
+		return "IPCC GCD MMIO access-protected";
+	return NULL;
+}
+
+/* PAR_EL1 success format: PA[51:12], ATTR[63:56] (Arm DDI 0487). */
+static const char *ipcc_par_error(UINT64 par, UINT32 addr)
+{
+	UINT8 attr = par >> 56;
+
+	if (par & 1)
+		return "IPCC stage-1 write translation fault";
+	if ((par & 0x000ffffffffff000ULL) != ((UINT64)addr & ~0xfffULL))
+		return "IPCC stage-1 translation not identity";
+	/* Accept only architectural Device memory encodings. */
+	if (attr != 0x00 && attr != 0x04 && attr != 0x08 && attr != 0x0c)
+		return "IPCC stage-1 mapping not Device memory";
+	return NULL;
+}
+
+/*
+ * Query the existing translation, not the device. At EL1 this validates
+ * stage 1 only: the hypervisor/interconnect may still reject an access.
+ * Do not change MMU configuration, MAIR, or mappings.
+ */
+static const char *ipcc_translation_error(UINT32 addr, BOOLEAN log)
+{
+#ifdef __aarch64__
+	UINT64 el, sctlr, par, saved, daif;
+	UINT64 va = addr;
+
+	__asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
+	if (el == 4)
+		__asm__ volatile("mrs %0, SCTLR_EL1" : "=r"(sctlr));
+	else if (el == 8)
+		__asm__ volatile("mrs %0, SCTLR_EL2" : "=r"(sctlr));
+	else
+		return "unsupported UEFI exception level";
+	if (!(sctlr & 1))
+		return "UEFI stage-1 MMU disabled";
+
+	/*
+	 * Keep PAR private during the translation, as ARM64 Linux does.
+	 * Restore the original PAR and interrupt-mask state immediately.
+	 */
+	if (el == 4)
+		__asm__ volatile(
+			"mrs %0, daif\n"
+			"msr daifset, #3\n"
+			"mrs %1, par_el1\n"
+			"at s1e1w, %3\n"
+			"isb\n"
+			"mrs %2, par_el1\n"
+			"msr par_el1, %1\n"
+			"msr daif, %0\n"
+			"isb"
+			: "=&r"(daif), "=&r"(saved), "=&r"(par) : "r"(va) : "memory");
+	else
+		__asm__ volatile(
+			"mrs %0, daif\n"
+			"msr daifset, #3\n"
+			"mrs %1, par_el1\n"
+			"at s1e2w, %3\n"
+			"isb\n"
+			"mrs %2, par_el1\n"
+			"msr par_el1, %1\n"
+			"msr daif, %0\n"
+			"isb"
+			: "=&r"(daif), "=&r"(saved), "=&r"(par) : "r"(va) : "memory");
+	if (log)
+		Print(u"qebspil: IPCC EL%d write-translation PAR=%08x%08x\n",
+		      (UINT32)(el >> 2), (UINT32)(par >> 32), (UINT32)par);
+	return ipcc_par_error(par, addr);
+#else
+	(void)addr;
+	(void)log;
+	(void)ipcc_par_error;
+	return "ARM64 write-translation probe unavailable";
+#endif
+}
+
 static void adsp_ack_prepare(const void *dtb, int node,
 			     UINT32 inbound, UINT32 outbound)
 {
@@ -418,6 +555,7 @@ static void adsp_ack_prepare(const void *dtb, int node,
 
 	/* Every rejected guard is reported again at the capture pause. */
 	adsp_doorbell = NULL;
+	adsp_gcd_mapping = FALSE;
 	adsp_arm_detail = "not a Latitude 7455 X1E DTB";
 	if (fdt_node_check_compatible(dtb, 0, "dell,latitude-7455") ||
 	    fdt_node_check_compatible(dtb, 0, "qcom,x1e80100"))
@@ -445,20 +583,32 @@ static void adsp_ack_prepare(const void *dtb, int node,
 		return;
 
 	adsp_arm_detail = ipcc_map_error(addr, size);
+	/* Boot-only MMIO can be absent from GetMemoryMap(). Never override
+	 * a conflicting/protected EFI descriptor using the GCD fallback.
+	 */
+	if (adsp_arm_detail == ipcc_map_absent) {
+		adsp_arm_detail = ipcc_gcd_error(addr, size);
+		if (!adsp_arm_detail) {
+			adsp_arm_detail = ipcc_translation_error(addr + IPCC_SEND_ID, TRUE);
+			adsp_gcd_mapping = !adsp_arm_detail;
+		}
+	}
 	if (adsp_arm_detail) {
 		Print(u"qebspil: ADSP SSR experiment skipped: %a\n", adsp_arm_detail);
 		return;
 	}
 
 	adsp_doorbell = (volatile UINT32 *)(UINTN)(addr + IPCC_SEND_ID);
-	Print(u"qebspil: ADSP SSR experiment armed (existing mailbox only)\n");
+	Print(u"qebspil: ADSP SSR experiment armed (%a)\n",
+	      adsp_gcd_mapping ? "GCD MMIO + ARM translation" : "EFI MMIO map");
 }
 
 /*
  * Update only the AP-owned slot after validating both current headers.
  * Return a reason on every no-write path, NULL after publishing.
  */
-static const char *adsp_publish_ack(struct smem_view in, struct smem_view out)
+static const char *adsp_publish_ack(struct smem_view in, struct smem_view out,
+				    BOOLEAN recheck_mapping)
 {
 	static const char master[] = "master-kernel";
 	struct smp2p_state ri, ro;
@@ -497,6 +647,14 @@ static const char *adsp_publish_ack(struct smem_view in, struct smem_view out)
 	if (status == EFI_SUCCESS && (ro.entries != 1 || ro.value))
 		return "AP mailbox already has active entries";
 
+	/* Revalidate an existing GCD-backed translation before any write. */
+	if (recheck_mapping) {
+		const char *detail = ipcc_translation_error(X1E_IPCC_BASE + IPCC_SEND_ID, FALSE);
+
+		if (detail)
+			return detail;
+	}
+
 	/* Only the observed Dell state (empty or idle master-kernel) is handled. */
 	p = (volatile UINT8 *)out.base;
 	if (status == EFI_NOT_FOUND) {
@@ -530,7 +688,7 @@ static void try_adsp_ack(const struct dsp_diag *dsp)
 	    EFI_ERROR(find_item(smem, 2, dsp->outbound_item, &out)))
 		detail = "missing ADSP mailbox";
 	else
-		detail = adsp_publish_ack(in, out);
+		detail = adsp_publish_ack(in, out, adsp_gcd_mapping);
 
 	if (detail) {
 		if (detail != adsp_ack_detail)
@@ -577,6 +735,7 @@ void smp2p_prepare(const void *dtb)
 	smem = (struct smem_view){ 0 };
 #if QEBSPIL_ADSP_SSR_ACK
 	adsp_doorbell = NULL;
+	adsp_gcd_mapping = FALSE;
 	adsp_ack_sent = FALSE;
 	adsp_ack_detail = NULL;
 	adsp_arm_detail = "ADSP SMP2P configuration not found";
