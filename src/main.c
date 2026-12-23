@@ -17,15 +17,19 @@ static EFI_STATUS efi_late_ebs(void)
 
 	status = pil_finish_all();
 	if (status == EFI_NOT_FOUND)
-		return EFI_SUCCESS; /* No rempteprocs found */
-	if (!EFI_ERROR(status))
+		return EFI_SUCCESS; /* No remoteprocs started */
+	if (EFI_ERROR(status))
 		return status;
 
 	/*
-	 * Wait a bit to let remoteprocs finish handover.
-	 * FIXME: Wait for the SMP2P signals instead
+	 * Wait a bit to let remoteprocs finish handover after startup.
+	 * Stall() takes microseconds, not nanoseconds.
+	 * FIXME: Wait for the SMP2P signals instead.
 	 */
-	return BS->Stall(500 * 1000 * 1000);
+	Print(u"qebspil: Waiting 500 ms for DSP handover\n");
+	status = BS->Stall(500 * 1000);
+	Print(u"qebspil: Handover delay completed: %r\n", status);
+	return status;
 }
 
 static EFI_STATUS efi_dtb_changed(void)
