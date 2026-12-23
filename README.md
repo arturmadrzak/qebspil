@@ -57,8 +57,14 @@ following branches:
 This experimental branch samples the ADSP/CDSP inbound SMP2P
 `slave-kernel` state before PAS startup, after lite shutdown (ADSP),
 after full PAS startup, and immediately before returning to the OS.
-It reads the SMEM heap/partition metadata and selected item only, using
+It reads the SMEM heap/partition metadata and selected items only, using
 the X1E reserved-memory and SMP2P definitions from the installed DTB.
+The first cell of `qcom,smem` is the DSP-to-AP inbound item (ADSP 443,
+CDSP 94 in hamoa.dtsi); the second is the AP-to-DSP outbound item
+(ADSP 429, CDSP 432). The AP-owned `master-kernel` item is sampled
+separately to diagnose negotiation and restart state without modifying it.
+Missing items, unpublished headers and invalid headers are distinguished
+in the logs.
 It assumes that the platform's UEFI exposes the SMEM region at its
 physical address and that the shared-memory reads are coherent.
 
@@ -67,7 +73,10 @@ photographing the logs. The readiness result requires seeing a fresh
 READY assertion (or a newly published item), HANDOVER, and no FATAL or
 STOP-ACK. A READY bit that may be left over from lite firmware is
 reported as NOT VERIFIED, not as proof that the full DSP started.
-This checks the DSP-side handshake, not GLINK/audio/battery functionality.
+The separate `attach=` result reflects the inbound READY/FATAL/STOP bits
+that Linux checks on attach; `fresh=` reports the stricter test above.
+Neither result proves GLINK/audio/battery functionality or guarantees that
+Linux will attach (e.g. SysMon and later negotiation still matter).
 The late ExitBootServices callback cannot veto OS startup: timeout or
 an inconclusive result is logged, and boot continues.
 
@@ -78,6 +87,17 @@ For a native ARM64 debug build:
 
 Set `QEBSPIL_WAIT_SMP2P=0` to restore the previous fixed-delay
 behavior. Non-X1E remoteprocs retain that behavior automatically.
+
+Run the host-side SMP2P regression tests with a C compiler (no EFI
+submodules or target hardware needed):
+
+    cc -std=gnu11 -Wall -Wextra -Werror -Itests/include -I. \
+        -DQEBSPIL_WAIT_SMP2P=1 -DQEBSPIL_WAIT_MS=10000 \
+        -DQEBSPIL_CAPTURE_MS=10000 tests/smp2p_test.c -o /tmp/qebspil-smp2p-test
+    /tmp/qebspil-smp2p-test
+
+These tests use synthetic SMEM and a mocked X1E device tree. They do
+not exercise EFI memory mapping, cache attributes or actual DSP firmware.
 
 ## Installation
 qebspil is an UEFI boot driver, it can be loaded manually from the EFI shell

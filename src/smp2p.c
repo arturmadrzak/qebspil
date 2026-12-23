@@ -20,6 +20,8 @@
 #define SMEM_GLOBAL_HOST	0xfffe
 #define SMEM_GLOBAL_TOC		208
 #define SMEM_ITEM_COUNT		512
+#define SMP2P_INBOUND		0
+#define SMP2P_OUTBOUND		1
 #define SMP2P_MAGIC		0x504d5324
 #define SMP2P_HEADER		20
 #define SMP2P_ENTRY		20
@@ -41,6 +43,12 @@ struct smem_view {
 };
 
 struct smp2p_state {
+	const char *detail;
+	BOOLEAN header_present;
+	UINT32 magic;
+	UINT32 sender;
+	UINT32 receiver;
+	UINT32 entries;
 	UINT32 value;
 	UINT32 flags;
 	UINT8 version;
@@ -51,6 +59,7 @@ struct dsp_diag {
 	const char *name;
 	UINT32 pid;
 	UINT32 item;
+	UINT32 outbound_item;
 	BOOLEAN configured;
 	BOOLEAN attempted;
 	BOOLEAN started;
@@ -213,7 +222,7 @@ static EFI_STATUS find_item(struct smem_view region, UINT32 pid, UINT32 item,
 	}
 
 	if (version == 12)
-		return EFI_NOT_FOUND;
+		return EFI_VOLUME_CORRUPTED; /* Required global partition missing */
 	if (item >= SMEM_ITEM_COUNT ||
 	    !contains(toc_off, SMEM_GLOBAL_TOC + item * 16, 16))
 		return EFI_INVALID_PARAMETER;
@@ -230,53 +239,85 @@ static EFI_STATUS find_item(struct smem_view region, UINT32 pid, UINT32 item,
 	return EFI_SUCCESS;
 }
 
-static EFI_STATUS read_state(struct smem_view region, UINT32 pid, UINT32 item,
-			    struct smp2p_state *state)
+static EFI_STATUS read_item_state(struct smem_view region, UINT32 pid,
+				  UINT32 item, BOOLEAN outbound,
+				  struct smp2p_state *state)
 {
-	static const char name[] = "slave-kernel";
-	struct smem_view inbound;
+	const char *name = outbound ? "master-kernel" : "slave-kernel";
+	struct smem_view mailbox;
 	const volatile UINT8 *p;
 	EFI_STATUS status;
 	UINT32 total, valid;
 
-	status = find_item(region, pid, item, &inbound);
-	if (EFI_ERROR(status))
+	*state = (struct smp2p_state){ 0 };
+	status = find_item(region, pid, item, &mailbox);
+	if (EFI_ERROR(status)) {
+		state->detail = status == EFI_NOT_FOUND ? "item absent" : "SMEM lookup";
 		return status;
+	}
 
-	p = inbound.base;
-	if (inbound.size < SMP2P_HEADER || read32(p) != SMP2P_MAGIC ||
-	    read16(p + 8) != pid || read16(p + 10) != 0)
+	p = mailbox.base;
+	if (mailbox.size < SMP2P_HEADER) {
+		state->detail = "short header";
 		return EFI_VOLUME_CORRUPTED;
+	}
 
+	/* A nonzero version publishes the header and its initial entries. */
 	state->version = p[4];
-	if (!state->version)
-		return EFI_NOT_READY;
-	if (state->version > 2)
-		return EFI_UNSUPPORTED;
-
+	read_barrier();
+	state->header_present = TRUE;
+	state->magic = read32(p);
+	state->sender = read16(p + 8);
+	state->receiver = read16(p + 10);
+	state->flags = read32(p + 16);
 	total = read16(p + 12);
 	valid = read16(p + 14);
+	state->entries = valid;
 	read_barrier();
-	if (total > SMP2P_MAX_ENTRIES || valid > total ||
-	    !contains(inbound.size, SMP2P_HEADER, valid * SMP2P_ENTRY))
+
+	if (!state->version) {
+		state->detail = "version zero";
+		return EFI_NOT_READY;
+	}
+	if (state->magic != SMP2P_MAGIC ||
+	    state->sender != (outbound ? 0 : pid) ||
+	    state->receiver != (outbound ? pid : 0)) {
+		state->detail = "magic/PID mismatch";
 		return EFI_VOLUME_CORRUPTED;
+	}
+	if (state->version > 2) {
+		state->detail = "unsupported SMP2P version";
+		return EFI_UNSUPPORTED;
+	}
+	if (total > SMP2P_MAX_ENTRIES || valid > total ||
+	    !contains(mailbox.size, SMP2P_HEADER, valid * SMP2P_ENTRY)) {
+		state->detail = "invalid entry bounds";
+		return EFI_VOLUME_CORRUPTED;
+	}
 
 	for (UINTN i = 0; i < valid; i++) {
 		const volatile UINT8 *e = p + SMP2P_HEADER + i * SMP2P_ENTRY;
-		UINTN n;
+		UINTN n, len = strlen(name) + 1;
 
-		for (n = 0; n < sizeof(name); n++)
+		for (n = 0; n < len; n++)
 			if (e[n] != (UINT8)name[n])
 				break;
 
-		if (n != sizeof(name))
+		if (n != len)
 			continue;
 
-		state->flags = read32(p + 16);
 		state->value = read32(e + 16);
+		state->detail = "entry present";
 		return EFI_SUCCESS;
 	}
+	state->detail = outbound ? "master-kernel absent" : "slave-kernel absent";
 	return EFI_NOT_FOUND;
+}
+
+static EFI_STATUS read_state(struct smem_view region, UINT32 pid, UINT32 item,
+			    struct smp2p_state *state)
+{
+	return read_item_state(region, pid, item, FALSE, state);
 }
 
 static struct dsp_diag *find_dsp(const struct pil *pil)
@@ -290,15 +331,18 @@ static struct dsp_diag *find_dsp(const struct pil *pil)
 void smp2p_prepare(const void *dtb)
 {
 	int rmem, node;
-	UINT32 addr, size, local, remote, item;
+	UINT32 addr, size, local, remote, item, outbound;
 
 	smem = (struct smem_view){ 0 };
 	for (UINTN i = 0; i < ARRAY_SIZE(dsps); i++) {
+		dsps[i].item = 0;
+		dsps[i].outbound_item = 0;
 		dsps[i].configured = FALSE;
 		dsps[i].attempted = FALSE;
 		dsps[i].started = FALSE;
 		dsps[i].seen_clear = FALSE;
 		dsps[i].last_status = EFI_NOT_READY;
+		dsps[i].last = (struct smp2p_state){ 0 };
 	}
 	if (!QEBSPIL_WAIT_SMP2P || !dtb)
 		return;
@@ -327,12 +371,15 @@ void smp2p_prepare(const void *dtb)
 		    !lkfdt_node_is_available(dtb, node) ||
 		    lkfdt_getprop_u32(dtb, node, "qcom,local-pid", &local) || local ||
 		    lkfdt_getprop_u32(dtb, node, "qcom,remote-pid", &remote) ||
-		    lkfdt_u32list_get(dtb, node, "qcom,smem", 1, &item))
+		    lkfdt_u32list_get(dtb, node, "qcom,smem", SMP2P_INBOUND, &item) ||
+		    lkfdt_u32list_get(dtb, node, "qcom,smem", SMP2P_OUTBOUND, &outbound))
 			continue;
 		for (UINTN i = 0; i < ARRAY_SIZE(dsps); i++) {
 			if (remote != dsps[i].pid)
 				continue;
+			/* Like Linux: cell 0 is DSP -> AP; cell 1 is AP -> DSP. */
 			dsps[i].item = item;
+			dsps[i].outbound_item = outbound;
 			dsps[i].configured = TRUE;
 		}
 	}
@@ -340,7 +387,7 @@ void smp2p_prepare(const void *dtb)
 
 static void sample(struct dsp_diag *dsp, const char *stage, BOOLEAN always)
 {
-	struct smp2p_state now = { 0 };
+	struct smp2p_state now = { .detail = "no DTB configuration" };
 	EFI_STATUS status = EFI_NOT_FOUND;
 
 	if (dsp->configured)
@@ -356,12 +403,43 @@ static void sample(struct dsp_diag *dsp, const char *stage, BOOLEAN always)
 			      dsp->name, stage, now.version, now.value, now.flags,
 			      !!(now.value & SMP2P_READY), !!(now.value & SMP2P_HANDOVER),
 			      !!(now.value & SMP2P_FATAL), !!(now.value & SMP2P_STOP));
-	} else if (always || dsp->last_status != status) {
-		Print(u"qebspil: %a %a SMP2P item %d: %r\n",
-		      dsp->name, stage, dsp->item, status);
+	} else if (always || dsp->last_status != status ||
+		   dsp->last.detail != now.detail ||
+		   dsp->last.version != now.version ||
+		   dsp->last.entries != now.entries ||
+		   dsp->last.flags != now.flags ||
+		   dsp->last.magic != now.magic ||
+		   dsp->last.sender != now.sender ||
+		   dsp->last.receiver != now.receiver) {
+		Print(u"qebspil: %a %a inbound %d: %r (%a)\n",
+		      dsp->name, stage, dsp->item, status, now.detail);
+		if (now.header_present)
+			Print(u"qebspil:   magic=%08x v%d %d->%d n=%d flags=%x\n",
+			      now.magic, now.version, now.sender, now.receiver,
+			      now.entries, now.flags);
 	}
 	dsp->last_status = status;
 	dsp->last = now;
+}
+
+/* Observe the AP-owned mailbox too; never reset or negotiate it here. */
+static void sample_outbound(const struct dsp_diag *dsp, const char *stage)
+{
+	struct smp2p_state out;
+	EFI_STATUS status;
+
+	if (!dsp->configured)
+		return;
+
+	status = read_item_state(smem, dsp->pid, dsp->outbound_item, TRUE, &out);
+	if (out.header_present)
+		Print(u"qebspil: %a %a AP->DSP %d v%d %d->%d n=%d flags=%x master=%x (%a)\n",
+		      dsp->name, stage, dsp->outbound_item, out.version,
+		      out.sender, out.receiver, out.entries, out.flags,
+		      out.value, out.detail);
+	else
+		Print(u"qebspil: %a %a AP->DSP %d: %r (%a)\n",
+		      dsp->name, stage, dsp->outbound_item, status, out.detail);
 }
 
 void smp2p_before_start(const struct pil *pil)
@@ -374,9 +452,10 @@ void smp2p_before_start(const struct pil *pil)
 	if (!dsp->configured)
 		Print(u"qebspil: %a SMP2P configuration unavailable in DTB\n", dsp->name);
 	else
-		Print(u"qebspil: %a SMP2P inbound item %d, PID %d\n",
-		      dsp->name, dsp->item, dsp->pid);
+		Print(u"qebspil: %a SMP2P inbound %d outbound %d PID %d\n",
+		      dsp->name, dsp->item, dsp->outbound_item, dsp->pid);
 	sample(dsp, "before start", TRUE);
+	sample_outbound(dsp, "before");
 	/* A previously absent CDSP item can be freshly published on startup. */
 	if (dsp->configured && dsp->last_status == EFI_NOT_FOUND)
 		dsp->seen_clear = TRUE;
@@ -386,8 +465,12 @@ void smp2p_after_lite_stop(const struct pil *pil)
 {
 	struct dsp_diag *dsp = find_dsp(pil);
 
-	if (QEBSPIL_WAIT_SMP2P && dsp && dsp->attempted)
+	if (QEBSPIL_WAIT_SMP2P && dsp && dsp->attempted) {
 		sample(dsp, "after lite stop", TRUE);
+		if (dsp->configured && dsp->last_status == EFI_NOT_FOUND)
+			dsp->seen_clear = TRUE;
+		sample_outbound(dsp, "after lite stop");
+	}
 }
 
 void smp2p_after_start(const struct pil *pil, EFI_STATUS status)
@@ -400,6 +483,17 @@ void smp2p_after_start(const struct pil *pil, EFI_STATUS status)
 	if (!dsp->started)
 		Print(u"qebspil: %a PAS startup failed: %r\n", dsp->name, status);
 	sample(dsp, "after PAS start", TRUE);
+	sample_outbound(dsp, "after PAS");
+}
+
+/* Linux qcom_pas_attach() checks READY, FATAL and STOP, not HANDOVER. */
+static const char *attach_state(const struct dsp_diag *dsp)
+{
+	if (EFI_ERROR(dsp->last_status))
+		return "UNKNOWN";
+	if (dsp->last.value & (SMP2P_FATAL | SMP2P_STOP))
+		return "NO (fatal/stop)";
+	return dsp->last.value & SMP2P_READY ? "YES" : "NO (ready low)";
 }
 
 static BOOLEAN ready(const struct dsp_diag *dsp)
@@ -452,11 +546,14 @@ BOOLEAN smp2p_wait_for_remotes(void)
 	}
 
 	for (UINTN i = 0; i < ARRAY_SIZE(dsps); i++) {
-		if (dsps[i].attempted)
-			Print(u"qebspil: %a after %d ms: %a (ready-low/absent-seen=%d)\n",
-			      dsps[i].name, (UINT32)waited,
-			      ready(&dsps[i]) ? "READY+HANDOVER" : "NOT VERIFIED",
-			      dsps[i].seen_clear);
+		if (!dsps[i].attempted)
+			continue;
+
+		sample_outbound(&dsps[i], "settled");
+		Print(u"qebspil: %a after %d ms: attach=%a fresh=%a (clear/absent=%d)\n",
+		      dsps[i].name, (UINT32)waited, attach_state(&dsps[i]),
+		      ready(&dsps[i]) ? "VERIFIED" : "NOT VERIFIED",
+		      dsps[i].seen_clear);
 	}
 
 	Print(u"qebspil: Log capture pause: %d ms\n", (UINT32)QEBSPIL_CAPTURE_MS);
@@ -467,8 +564,10 @@ BOOLEAN smp2p_wait_for_remotes(void)
 		if (!dsps[i].attempted)
 			continue;
 		sample(&dsps[i], "final", TRUE);
-		Print(u"qebspil: %a final: %a\n", dsps[i].name,
-		      ready(&dsps[i]) ? "READY+HANDOVER" : "NOT VERIFIED");
+		sample_outbound(&dsps[i], "final");
+		Print(u"qebspil: %a final: attach=%a fresh=%a\n",
+		      dsps[i].name, attach_state(&dsps[i]),
+		      ready(&dsps[i]) ? "VERIFIED" : "NOT VERIFIED");
 	}
 	Print(u"qebspil: Continuing to OS (diagnostics only)\n");
 	return TRUE;
