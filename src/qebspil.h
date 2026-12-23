@@ -64,6 +64,12 @@ void pil_free_all(void);
 
 const struct pil_type *pil_types_find(const char *compatible);
 
+void smp2p_prepare(const void *dtb);
+void smp2p_before_start(const struct pil *pil);
+void smp2p_after_lite_stop(const struct pil *pil);
+void smp2p_after_start(const struct pil *pil, EFI_STATUS status);
+BOOLEAN smp2p_wait_for_remotes(void);
+
 EFI_STATUS scm_init(void);
 EFI_STATUS scm_pil_init(UINT8 pas_id, EFI_PHYSICAL_ADDRESS metadata);
 EFI_STATUS scm_pil_mem_setup(UINT8 pas_id, EFI_PHYSICAL_ADDRESS addr, UINTN size);

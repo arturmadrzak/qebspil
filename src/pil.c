@@ -232,6 +232,7 @@ static EFI_STATUS pil_finish(struct pil *pil)
 	 * their metadata prepared, so only now disturb the running DSP.
 	 * Stop the main component first, then the DTB.
 	 */
+	smp2p_before_start(pil);
 	for (enum pil_component b = PIL_COMPONENTS; b > 0; b--) {
 		UINT8 id = pil->type->id[b - 1].lite;
 
@@ -245,8 +246,10 @@ static EFI_STATUS pil_finish(struct pil *pil)
 		      pil->type->compatible, pil_component_names[b - 1], id, status);
 	}
 
-	if (replace_lite)
+	if (replace_lite) {
+		smp2p_after_lite_stop(pil);
 		return pil_start_sequential(pil);
+	}
 
 	/* Preserve the original ordering for processors without lite firmware. */
 	for (enum pil_component c = 0; c < PIL_COMPONENTS; c++) {
@@ -291,6 +294,7 @@ EFI_STATUS pil_finish_all(void)
 			break;
 
 		status = pil_finish(&loaded_pil[i]);
+		smp2p_after_start(&loaded_pil[i], status);
 		if (!EFI_ERROR(status))
 			found = EFI_SUCCESS;
 	}

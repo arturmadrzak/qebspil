@@ -33,6 +33,13 @@ FORMAT		:= -O efi-bsdrv-$(ARCH)
 QEBSPIL_ALWAYS_START	?= 0
 EFI_CFLAGS		+= -DQEBSPIL_ALWAYS_START=$(QEBSPIL_ALWAYS_START)
 
+QEBSPIL_WAIT_SMP2P	?= 1
+QEBSPIL_WAIT_MS		?= 10000
+QEBSPIL_CAPTURE_MS	?= 10000
+EFI_CFLAGS		+= -DQEBSPIL_WAIT_SMP2P=$(QEBSPIL_WAIT_SMP2P)
+EFI_CFLAGS		+= -DQEBSPIL_WAIT_MS=$(QEBSPIL_WAIT_MS)
+EFI_CFLAGS		+= -DQEBSPIL_CAPTURE_MS=$(QEBSPIL_CAPTURE_MS)
+
 QEBSPIL_OBJS := \
 	src/dtb.o \
 	src/event.o \
@@ -41,6 +48,7 @@ QEBSPIL_OBJS := \
 	src/pil.o \
 	src/pil-types.o \
 	src/scm.o \
+	src/smp2p.o \
 	src/external/cache.o \
 	src/external/libc.o \
 	src/external/lkfdt.o \

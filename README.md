@@ -52,6 +52,33 @@ following branches:
   - **Linux 6.16:** https://git.codelinaro.org/stephan.gerhold/linux/-/tree/wip/x1e80100-6.16-el2
   - **Linux 6.17:** https://git.codelinaro.org/stephan.gerhold/linux/-/tree/wip/qcom-laptops-6.17-el2
 
+### X1E SMP2P boot diagnostics
+
+This experimental branch samples the ADSP/CDSP inbound SMP2P
+`slave-kernel` state before PAS startup, after lite shutdown (ADSP),
+after full PAS startup, and immediately before returning to the OS.
+It reads the SMEM heap/partition metadata and selected item only, using
+the X1E reserved-memory and SMP2P definitions from the installed DTB.
+It assumes that the platform's UEFI exposes the SMEM region at its
+physical address and that the shared-memory reads are coherent.
+
+Polling runs for up to 10 seconds, followed by a 10-second pause for
+photographing the logs. The readiness result requires seeing a fresh
+READY assertion (or a newly published item), HANDOVER, and no FATAL or
+STOP-ACK. A READY bit that may be left over from lite firmware is
+reported as NOT VERIFIED, not as proof that the full DSP started.
+This checks the DSP-side handshake, not GLINK/audio/battery functionality.
+The late ExitBootServices callback cannot veto OS startup: timeout or
+an inconclusive result is logged, and boot continues.
+
+For a native ARM64 debug build:
+
+    make clean
+    make QEBSPIL_WAIT_SMP2P=1 QEBSPIL_WAIT_MS=10000 QEBSPIL_CAPTURE_MS=10000
+
+Set `QEBSPIL_WAIT_SMP2P=0` to restore the previous fixed-delay
+behavior. Non-X1E remoteprocs retain that behavior automatically.
+
 ## Installation
 qebspil is an UEFI boot driver, it can be loaded manually from the EFI shell
 or loaded automatically by the UEFI firmware and/or bootloader.
