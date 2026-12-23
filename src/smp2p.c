@@ -18,6 +18,7 @@
 #define SMEM_PART_HEADER	32
 #define SMEM_ITEM_HEADER	16
 #define SMEM_GLOBAL_HOST	0xfffe
+#define SMEM_HOST_ANY		(~0U)
 #define SMEM_GLOBAL_TOC		208
 #define SMEM_ITEM_COUNT		512
 #define SMP2P_INBOUND		0
@@ -31,6 +32,7 @@
 #define SMP2P_HANDOVER		(1U << 2)
 #define SMP2P_STOP		(1U << 3)
 #define POLL_MS			50
+#define CRASH_REASON_LEN	96
 
 #if QEBSPIL_WAIT_MS < 0 || QEBSPIL_WAIT_MS > 60000 || \
     QEBSPIL_CAPTURE_MS < 0 || QEBSPIL_CAPTURE_MS > 60000
@@ -60,6 +62,7 @@ struct dsp_diag {
 	UINT32 pid;
 	UINT32 item;
 	UINT32 outbound_item;
+	UINT32 crash_item;
 	BOOLEAN configured;
 	BOOLEAN attempted;
 	BOOLEAN started;
@@ -70,8 +73,8 @@ struct dsp_diag {
 
 static struct smem_view smem;
 static struct dsp_diag dsps[] = {
-	{ .compatible = "qcom,x1e80100-adsp-pas", .name = "ADSP", .pid = 2 },
-	{ .compatible = "qcom,x1e80100-cdsp-pas", .name = "CDSP", .pid = 5 },
+	{ .compatible = "qcom,x1e80100-adsp-pas", .name = "ADSP", .pid = 2, .crash_item = 423 },
+	{ .compatible = "qcom,x1e80100-cdsp-pas", .name = "CDSP", .pid = 5, .crash_item = 601 },
 };
 
 /* UEFI must already expose SMEM at its physical address. No cache writes. */
@@ -442,6 +445,57 @@ static void sample_outbound(const struct dsp_diag *dsp, const char *stage)
 		      dsp->name, stage, dsp->outbound_item, status, out.detail);
 }
 
+/*
+ * The Linux q6v5 watchdog/fatal handlers read these global SMEM items.
+ * A reason string can survive a DSP restart; report it as a snapshot,
+ * not as proof that the current full image has crashed.
+ */
+static EFI_STATUS read_crash_reason(struct smem_view region, UINT32 item,
+				   char reason[CRASH_REASON_LEN + 1],
+				   BOOLEAN *truncated)
+{
+	struct smem_view msg;
+	EFI_STATUS status;
+	UINTN i;
+
+	reason[0] = 0;
+	*truncated = FALSE;
+	status = find_item(region, SMEM_HOST_ANY, item, &msg);
+	if (EFI_ERROR(status))
+		return status;
+
+	for (i = 0; i < msg.size && i < CRASH_REASON_LEN; i++) {
+		UINT8 c = msg.base[i];
+
+		if (!c)
+			break;
+
+		reason[i] = c >= 32 && c <= 126 ? (char)c : '?';
+	}
+	reason[i] = 0;
+	*truncated = i == CRASH_REASON_LEN && i < msg.size && msg.base[i];
+	return EFI_SUCCESS;
+}
+
+static void sample_crash_reason(const struct dsp_diag *dsp, const char *stage)
+{
+	char reason[CRASH_REASON_LEN + 1];
+	BOOLEAN truncated;
+	EFI_STATUS status;
+
+	if (!dsp->configured)
+		return;
+
+	status = read_crash_reason(smem, dsp->crash_item, reason, &truncated);
+	if (EFI_ERROR(status))
+		Print(u"qebspil: %a %a crash item %d: %r\n",
+		      dsp->name, stage, dsp->crash_item, status);
+	else
+		Print(u"qebspil: %a %a crash item %d: %a%a\n",
+		      dsp->name, stage, dsp->crash_item, reason[0] ? reason : "(empty)",
+		      truncated ? "..." : "");
+}
+
 void smp2p_before_start(const struct pil *pil)
 {
 	struct dsp_diag *dsp = find_dsp(pil);
@@ -456,6 +510,7 @@ void smp2p_before_start(const struct pil *pil)
 		      dsp->name, dsp->item, dsp->outbound_item, dsp->pid);
 	sample(dsp, "before start", TRUE);
 	sample_outbound(dsp, "before");
+	sample_crash_reason(dsp, "before");
 	/* A previously absent CDSP item can be freshly published on startup. */
 	if (dsp->configured && dsp->last_status == EFI_NOT_FOUND)
 		dsp->seen_clear = TRUE;
@@ -550,6 +605,7 @@ BOOLEAN smp2p_wait_for_remotes(void)
 			continue;
 
 		sample_outbound(&dsps[i], "settled");
+		sample_crash_reason(&dsps[i], "settled");
 		Print(u"qebspil: %a after %d ms: attach=%a fresh=%a (clear/absent=%d)\n",
 		      dsps[i].name, (UINT32)waited, attach_state(&dsps[i]),
 		      ready(&dsps[i]) ? "VERIFIED" : "NOT VERIFIED",
@@ -565,6 +621,8 @@ BOOLEAN smp2p_wait_for_remotes(void)
 			continue;
 		sample(&dsps[i], "final", TRUE);
 		sample_outbound(&dsps[i], "final");
+		if (!ready(&dsps[i]))
+			sample_crash_reason(&dsps[i], "final");
 		Print(u"qebspil: %a final: attach=%a fresh=%a\n",
 		      dsps[i].name, attach_state(&dsps[i]),
 		      ready(&dsps[i]) ? "VERIFIED" : "NOT VERIFIED");

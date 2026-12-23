@@ -108,6 +108,8 @@ int main(void) {
 	struct pil_type adsp={.compatible="qcom,x1e80100-adsp-pas"};
 	struct pil a={.type=&adsp};
 	struct smp2p_state state;
+	char reason[CRASH_REASON_LEN + 1];
+	BOOLEAN truncated;
 	/* This would fail against the original wrong index. */
 	smp2p_prepare((const void *)1);
 	assert(dsps[0].configured && dsps[0].item==443 && dsps[0].outbound_item==429);
@@ -165,6 +167,18 @@ int main(void) {
 	assert(!strcmp(attach_state(&dsps[0]),"NO (fatal/stop)"));
 	dsps[0].last_status=EFI_NOT_FOUND;
 	assert(!strcmp(attach_state(&dsps[0]),"UNKNOWN")); test_count++;
+	/* Crash reasons use the global partition, even with private edges.
+	 * CDSP item 601 is valid on v12, beyond the legacy global heap table. */
+	init(12); p=uncached(0,0x10000,0xfffe,0xfffe,601,5,0);
+	q=uncached(1,0x12000,0,5,601,5,0);
+	memset(p,0,340); memcpy(p,"DSP error\n",10);
+	assert(read_crash_reason(view,601,reason,&truncated)==EFI_SUCCESS);
+	assert(!strcmp(reason,"DSP error?") && !truncated);
+	memset(p,'X',340);
+	assert(read_crash_reason(view,601,reason,&truncated)==EFI_SUCCESS);
+	assert(strlen(reason)==CRASH_REASON_LEN && truncated);
+	assert(read_crash_reason(view,423,reason,&truncated)==EFI_NOT_FOUND);
+	test_count++;
 	/* No target, no delay. */
 	smp2p_prepare(NULL); stalled=0; assert(!smp2p_wait_for_remotes() && !stalled); test_count++;
 	(void)q;

@@ -64,7 +64,9 @@ CDSP 94 in hamoa.dtsi); the second is the AP-to-DSP outbound item
 (ADSP 429, CDSP 432). The AP-owned `master-kernel` item is sampled
 separately to diagnose negotiation and restart state without modifying it.
 Missing items, unpublished headers and invalid headers are distinguished
-in the logs.
+in the logs. The global crash-reason items used by Linux's q6v5 driver
+(ADSP 423, CDSP 601) are also sampled before startup and after polling.
+A nonempty reason can be stale; compare snapshots before interpreting it.
 It assumes that the platform's UEFI exposes the SMEM region at its
 physical address and that the shared-memory reads are coherent.
 
