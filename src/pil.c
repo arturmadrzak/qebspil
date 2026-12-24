@@ -92,8 +92,68 @@ EFI_STATUS pil_prepare(struct pil *pil)
 	return EFI_SUCCESS;
 }
 
+static EFI_STATUS pil_start_range(struct pil *pil, enum pil_component first,
+				  enum pil_component end)
+{
+	EFI_STATUS status;
+
+	for (enum pil_component c = first; c < end; c++) {
+		const struct pil_fw *fw = &pil->fw[c];
+
+		if (!pil_has_component(pil, c))
+			continue;
+
+		status = scm_pil_init(pil->type->id[c].full, fw->metadata);
+		if (EFI_ERROR(status)) {
+			Print(u"qebspil: Failed to init firmware for %a%a: %r (wrong firmware?)\n",
+			      pil->type->compatible, pil_component_names[c], status);
+			return status;
+		}
+
+		status = scm_pil_mem_setup(pil->type->id[c].full, fw->mem_addr, fw->mem_size);
+		if (EFI_ERROR(status)) {
+			Print(u"qebspil: Failed to setup memory area for %a%a: %r\n",
+			      pil->type->compatible, pil_component_names[c], status);
+			return status;
+		}
+	}
+
+	for (enum pil_component c = first; c < end; c++) {
+		if (!pil_has_component(pil, c))
+			continue;
+
+		status = fw_load(&pil->fw[c]);
+		if (EFI_ERROR(status)) {
+			Print(u"qebspil: Failed to load firmware for %a%a: %r\n",
+			      pil->type->compatible, pil_component_names[c], status);
+			return status;
+		}
+	}
+
+	for (enum pil_component c = first; c < end; c++) {
+		if (!pil_has_component(pil, c))
+			continue;
+
+		status = scm_pil_start(pil->type->id[c].full);
+		if (EFI_ERROR(status)) {
+			Print(u"qebspil: Failed to authenticate and start firmware for %a%a: %r\n",
+			      pil->type->compatible, pil_component_names[c], status);
+
+			/* Rollback */
+			for (enum pil_component b = c; b > first; b--)
+				if (pil_has_component(pil, b - 1))
+					scm_pil_stop(pil->type->id[b - 1].full);
+
+			return status;
+		}
+	}
+
+	return EFI_SUCCESS;
+}
+
 static EFI_STATUS pil_finish(struct pil *pil)
 {
+	BOOLEAN replace_lite = FALSE;
 	EFI_STATUS status;
 
 	Print(u"qebspil: Starting remoteproc: %a\n", pil->type->compatible);
@@ -122,67 +182,29 @@ static EFI_STATUS pil_finish(struct pil *pil)
 		}
 	}
 
-	for (enum pil_component c = 0; c < PIL_COMPONENTS; c++) {
-		const struct pil_fw *fw = &pil->fw[c];
-
-		if (!pil_has_component(pil, c))
-			continue;
-
-		status = scm_pil_init(pil->type->id[c].full, fw->metadata);
-		if (EFI_ERROR(status)) {
-			Print(u"qebspil: Failed to init firmware for %a%a: %r (wrong firmware?)\n",
-			      pil->type->compatible, pil_component_names[c], status);
-			return status;
-		}
-
-		status = scm_pil_mem_setup(pil->type->id[c].full, fw->mem_addr, fw->mem_size);
-		if (EFI_ERROR(status)) {
-			Print(u"qebspil: Failed to setup memory area for %a%a: %r\n",
-			      pil->type->compatible, pil_component_names[c], status);
-			return status;
-		}
-	}
-
-	for (enum pil_component c = 0; c < PIL_COMPONENTS; c++) {
-		if (!pil_has_component(pil, c))
-			continue;
-
-		status = fw_load(&pil->fw[c]);
-		if (EFI_ERROR(status)) {
-			Print(u"qebspil: Failed to load firmware for %a%a: %r\n",
-			      pil->type->compatible, pil_component_names[c], status);
-			return status;
-		}
-	}
-
 	/* Stop lite firmware in reverse order (full first, then DTB) */
 	for (enum pil_component b = PIL_COMPONENTS; b > 0; b--) {
 		if (!pil_has_component(pil, b - 1) || !pil->type->id[b - 1].lite)
 			continue;
 
 		/* Ignore return status since we don't know if lite was running */
+		replace_lite = TRUE;
 		scm_pil_stop(pil->type->id[b - 1].lite);
 	}
 
-	for (enum pil_component c = 0; c < PIL_COMPONENTS; c++) {
-		if (!pil_has_component(pil, c))
-			continue;
+	if (!replace_lite)
+		return pil_start_range(pil, PIL_DTB, PIL_COMPONENTS);
 
-		status = scm_pil_start(pil->type->id[c].full);
-		if (EFI_ERROR(status)) {
-			Print(u"qebspil: Failed to authenticate and start firmware for %a%a: %r\n",
-			      pil->type->compatible, pil_component_names[c], status);
+	/* Complete the replacement DTB before initializing the main image. */
+	status = pil_start_range(pil, PIL_DTB, PIL_MAIN);
+	if (EFI_ERROR(status))
+		return status;
 
-			/* Rollback */
-			for (enum pil_component b = c; b > 0; b--)
-				if (pil_has_component(pil, b - 1))
-					scm_pil_stop(pil->type->id[b - 1].full);
+	status = pil_start_range(pil, PIL_MAIN, PIL_COMPONENTS);
+	if (EFI_ERROR(status) && pil_has_component(pil, PIL_DTB))
+		scm_pil_stop(pil->type->id[PIL_DTB].full);
 
-			return status;
-		}
-	}
-
-	return EFI_SUCCESS;
+	return status;
 }
 
 EFI_STATUS pil_finish_all(void)
