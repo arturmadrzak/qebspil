@@ -21,6 +21,7 @@ struct pil_type {
 	const char *compatible;
 	struct pil_id id[PIL_COMPONENTS];
 	EFI_GUID proxy_guid;
+	EFI_GUID main_proxy_guid;
 };
 
 struct pil_fw {

@@ -84,6 +84,14 @@ EFI_STATUS pil_prepare(struct pil *pil)
 		}
 	}
 
+	/* Some X1 firmware exposes a separate, optional main-image proxy. */
+	if (!IsZeroGuid(&pil->type->main_proxy_guid)) {
+		status = pil_proxy_vote(&pil->type->main_proxy_guid);
+		if (EFI_ERROR(status))
+			Print(u"qebspil: Optional main proxy vote failed for %a: %r\n",
+			      pil->type->compatible, status);
+	}
+
 	/*
 	 * We could move fw_check() and fw_load_metadata() here, but for now
 	 * we just do it all together in pil_finish() below (on late EBS).

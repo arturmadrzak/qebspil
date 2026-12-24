@@ -43,6 +43,7 @@ static const struct pil_type pil_types[] = {
 			.lite = 41,
 		},
 		.proxy_guid = PIL_PROXY_ADSP_DTB_GUID,
+		.main_proxy_guid = PIL_PROXY_ADSP_GUID,
 	},
 	{
 		.compatible = "qcom,x1e80100-cdsp-pas",
