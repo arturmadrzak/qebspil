@@ -41,6 +41,7 @@ QEBSPIL_OBJS := \
 	src/pil.o \
 	src/pil-types.o \
 	src/scm.o \
+	src/smp2p.o \
 	src/external/cache.o \
 	src/external/libc.o \
 	src/external/lkfdt.o \

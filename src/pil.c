@@ -188,6 +188,7 @@ static EFI_STATUS pil_finish(struct pil *pil)
 EFI_STATUS pil_finish_all(void)
 {
 	EFI_STATUS found = EFI_NOT_FOUND;
+	BOOLEAN adsp_started = FALSE;
 	EFI_STATUS status;
 
 	for (UINTN i = 0; i < ARRAY_SIZE(loaded_pil); i++) {
@@ -195,10 +196,15 @@ EFI_STATUS pil_finish_all(void)
 			break;
 
 		status = pil_finish(&loaded_pil[i]);
-		if (!EFI_ERROR(status))
+		if (!EFI_ERROR(status)) {
 			found = EFI_SUCCESS;
+			if (loaded_pil[i].type == pil_types_find("qcom,x1e80100-adsp-pas"))
+				adsp_started = TRUE;
+		}
 	}
 
+	if (adsp_started)
+		smp2p_adsp_handover();
 	return found;
 }
 

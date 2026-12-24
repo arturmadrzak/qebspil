@@ -61,6 +61,9 @@ EFI_STATUS pil_finish_all(void);
 void pil_free(struct pil *pil);
 void pil_free_all(void);
 
+void smp2p_prepare(const void *dtb);
+void smp2p_adsp_handover(void);
+
 const struct pil_type *pil_types_find(const char *compatible);
 
 EFI_STATUS scm_init(void);

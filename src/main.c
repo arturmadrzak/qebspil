@@ -16,16 +16,7 @@ static EFI_STATUS efi_late_ebs(void)
 	EFI_STATUS status;
 
 	status = pil_finish_all();
-	if (status == EFI_NOT_FOUND)
-		return EFI_SUCCESS; /* No rempteprocs found */
-	if (!EFI_ERROR(status))
-		return status;
-
-	/*
-	 * Wait a bit to let remoteprocs finish handover.
-	 * FIXME: Wait for the SMP2P signals instead
-	 */
-	return BS->Stall(500 * 1000 * 1000);
+	return status == EFI_NOT_FOUND ? EFI_SUCCESS : status;
 }
 
 static EFI_STATUS efi_dtb_changed(void)
@@ -35,6 +26,7 @@ static EFI_STATUS efi_dtb_changed(void)
 
 	/* Free what we prepared last time in case the DTB changed */
 	pil_free_all();
+	smp2p_prepare(NULL);
 
 	status = LibGetSystemConfigurationTable(&EfiDtbTableGuid, &dtb);
 	if (status == EFI_NOT_FOUND)
@@ -47,6 +39,8 @@ static EFI_STATUS efi_dtb_changed(void)
 		return EFI_SUCCESS; /* No remoteprocs found */
 	if (EFI_ERROR(status))
 		return status;
+
+	smp2p_prepare(dtb);
 
 	/* Register late EBS event (if not already) to start the rprocs later */
 	if (!ebs_event) {
