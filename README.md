@@ -33,6 +33,20 @@ UEFI boot flow. Possible use cases include (for example):
 
 4. The output file is located at `out/qebspilaa64.efi`.
 
+## Dell Latitude 7455
+
+The default build handles a pending ADSP subsystem restart on the Latitude
+7455 when replacing the lite firmware. It checks the existing SMP2P mailboxes
+and IPCC mapping, acknowledges the restart and waits up to ten seconds for
+fresh READY and HANDOVER signals. A timeout warns and lets boot continue.
+The CDSP can finish negotiating with Linux after ExitBootServices.
+
+Use the regular build command above. No debug options are required.
+Run `sh tests/run.sh` with a native C compiler to exercise the mailbox
+checks, PAS sequencing and proxy votes using mocks. On hardware, check
+both remoteproc states, audio playback and battery readings after cold
+and warm boots.
+
 ## Usage
 Currently, qebspil becomes active only when a device tree is installed by the
 bootloader (e.g. when booting Linux using [systemd-boot] or [GRUB]). Only
